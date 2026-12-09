@@ -1,16 +1,17 @@
+
 /* ============================================================
    SCRIPT.JS
    PT Yih Quan Footwear Indonesia
    Rekap Target Harian Produksi Converse
    STITCHING : Repro dan WIP
-   ASSEMBLY  : Tanpa Repro dan WIP
+   ASSEMBLY  : Input, Output dan Scan PPC
    PERSENTASE: SCAN PPC / TARGET x 100%
    ============================================================ */
 
 'use strict';
 
 /* 1. KONFIGURASI */
-const APP_PASS_DEFAULT = 'yq2025';
+const APP_PASS_DEFAULT = 'yq2026CVSadmfebri';
 const STD_HOURS = 8;
 const TOTAL_LINE = 7;
 
@@ -99,33 +100,55 @@ function validDateString(value) {
         date.toISOString().slice(0, 10) === value;
 }
 
-/* 3. STATE DAN PENYIMPANAN */
-let state = {};
+/* 3. STATE, SUPABASE, DAN PENYIMPANAN LOKAL CADANGAN */
+const SB_CONFIG = window.SUPABASE_CONFIG || {};
+const SUPABASE_READY =
+    !!window.supabase &&
+    typeof SB_CONFIG.url === 'string' &&
+    SB_CONFIG.url.startsWith('https://') &&
+    !SB_CONFIG.url.includes('TEMPEL_') &&
+    typeof SB_CONFIG.publishableKey === 'string' &&
+    SB_CONFIG.publishableKey.startsWith('sb_publishable_') &&
+    !SB_CONFIG.publishableKey.includes('TEMPEL_');
 
+const sb = SUPABASE_READY
+    ? window.supabase.createClient(SB_CONFIG.url, SB_CONFIG.publishableKey)
+    : null;
+
+let legacyLocalState = {};
 try {
-    state = JSON.parse(localStorage.getItem('yqRecap') || '{}') || {};
+    legacyLocalState = JSON.parse(localStorage.getItem('yqRecap') || '{}') || {};
 } catch (error) {
-    state = {};
+    legacyLocalState = {};
 }
 
+let state = {};
 function saveState() {
     try {
         localStorage.setItem('yqRecap', JSON.stringify(state));
     } catch (error) {
-        alert('Data gagal disimpan. Penyimpanan browser mungkin penuh.');
+        console.warn('Cadangan lokal tidak dapat disimpan:', error);
     }
 }
 
 let currentDate = todayStr();
 let currentTab = 'home';
-let isAdmin = sessionStorage.getItem('yqAdmin') === '1';
+let isAdmin = false;
+let cloudUser = null;
 let shared = null;
+let realtimeChannel = null;
+let cloudSaveTimer = null;
+let cloudSaveChain = Promise.resolve();
+let realtimeBusy = false;
 
 /* 4. FORMAT DATA LINE */
 function defLines(tph = 160) {
     return Array.from({ length: TOTAL_LINE }, () => ({
         tph,
         ot: null,
+        workHours: STD_HOURS,
+        defaultOt: null,
+        input: 0,
         out: 0,
         scan: 0,
         repro: 0,
@@ -154,14 +177,17 @@ function norm(line) {
     return {
         tph: safeNumber(line.tph),
         ot: overtime,
+        workHours: line.workHours === undefined || line.workHours === null || line.workHours === ''
+            ? STD_HOURS
+            : Math.min(24, safeNumber(line.workHours)),
+        defaultOt: line.defaultOt === undefined || line.defaultOt === null || line.defaultOt === ''
+            ? null
+            : Math.min(16, safeNumber(line.defaultOt)),
+        input: safeNumber(line.input),
         out: safeNumber(line.out),
         scan: safeNumber(line.scan),
-
-        // Data lama tetap dibaca agar kompatibel.
-        // Assembly tidak menampilkan atau menghitung Repro dan WIP.
         repro: safeNumber(line.repro),
         wip: safeNumber(line.wip),
-
         remark: String(line.remark || '')
     };
 }
@@ -191,7 +217,7 @@ function checkHash() {
         };
 
         isAdmin = false;
-        sessionStorage.removeItem('yqAdmin');
+        
 
         return true;
 
@@ -230,21 +256,211 @@ function getDay(dateString) {
     return day;
 }
 
+/* 6A. KONEKSI DATABASE ONLINE */
+function blankDay() {
+    return {
+        stitching: defLines(160),
+        assembly: defLines(160)
+    };
+}
+
+async function loadCloudDate(dateString, shouldRender = true) {
+    if (!sb) {
+        if (shouldRender) renderAll();
+        return;
+    }
+
+    const { data, error } = await sb
+        .from('production_records')
+        .select('department,line_number,data')
+        .eq('work_date', dateString);
+
+    if (error) {
+        console.error('Gagal mengambil data Supabase:', error);
+        alert('Data online gagal dimuat. Periksa koneksi internet atau pengaturan Supabase.');
+        if (shouldRender) renderAll();
+        return;
+    }
+
+    const day = blankDay();
+    (data || []).forEach(row => {
+        if (
+            DEPTS.some(dept => dept.key === row.department) &&
+            Number.isInteger(Number(row.line_number)) &&
+            Number(row.line_number) >= 1 &&
+            Number(row.line_number) <= TOTAL_LINE
+        ) {
+            day[row.department][Number(row.line_number) - 1] = norm(row.data);
+        }
+    });
+
+    state[dateString] = day;
+    saveState();
+
+    if (shouldRender) renderAll();
+}
+
+function rowsForDate(dateString, day) {
+    const rows = [];
+    DEPTS.forEach(dept => {
+        for (let i = 0; i < TOTAL_LINE; i++) {
+            rows.push({
+                work_date: dateString,
+                department: dept.key,
+                line_number: i + 1,
+                data: norm(day[dept.key][i]),
+                updated_by: cloudUser ? cloudUser.id : null
+            });
+        }
+    });
+    return rows;
+}
+
+async function saveCloudDate(dateString) {
+    if (!sb || !isAdmin || !cloudUser || shared) return;
+
+    const day = getDay(dateString);
+    const rows = rowsForDate(dateString, day);
+
+    const { error } = await sb
+        .from('production_records')
+        .upsert(rows, { onConflict: 'work_date,department,line_number' });
+
+    if (error) {
+        console.error('Gagal menyimpan data:', error);
+        alert('Data belum berhasil disimpan ke database online: ' + error.message);
+        return false;
+    }
+
+    saveState();
+    return true;
+}
+
+function scheduleCloudSave() {
+    if (!isAdmin || !sb) return;
+    clearTimeout(cloudSaveTimer);
+    cloudSaveTimer = setTimeout(() => {
+        cloudSaveChain = cloudSaveChain
+            .then(() => saveCloudDate(currentDate))
+            .catch(error => console.error(error));
+    }, 450);
+}
+
+async function migrateLegacyDataIfEmpty() {
+    if (!sb || !isAdmin || !cloudUser) return;
+
+    const { count, error } = await sb
+        .from('production_records')
+        .select('id', { count: 'exact', head: true });
+
+    if (error) {
+        console.warn('Pemeriksaan data lama dilewati:', error.message);
+        return;
+    }
+
+    const dates = Object.keys(legacyLocalState || {}).filter(validDateString);
+    if (count !== 0 || dates.length === 0) return;
+
+    const ok = confirm(
+        'Database online masih kosong. Ditemukan data lama di browser admin (' +
+        dates.length + ' tanggal). Pindahkan data lama tersebut ke database online sekarang?'
+    );
+    if (!ok) return;
+
+    const rows = [];
+    dates.forEach(dateString => {
+        const rawDay = legacyLocalState[dateString] || {};
+        const day = blankDay();
+        DEPTS.forEach(dept => {
+            if (Array.isArray(rawDay[dept.key])) {
+                day[dept.key] = Array.from(
+                    { length: TOTAL_LINE },
+                    (_, i) => norm(rawDay[dept.key][i])
+                );
+            }
+        });
+        rows.push(...rowsForDate(dateString, day));
+    });
+
+    const { error: uploadError } = await sb
+        .from('production_records')
+        .upsert(rows, { onConflict: 'work_date,department,line_number' });
+
+    if (uploadError) {
+        alert('Pemindahan data lama gagal: ' + uploadError.message);
+        return;
+    }
+
+    alert('Data lama berhasil dipindahkan ke database online.');
+    await loadCloudDate(currentDate, true);
+}
+
+async function checkAdminRole(user) {
+    if (!sb || !user) return false;
+
+    const { data, error } = await sb
+        .from('user_roles')
+        .select('role')
+        .eq('user_id', user.id)
+        .maybeSingle();
+
+    if (error) {
+        console.error('Gagal memeriksa hak admin:', error);
+        return false;
+    }
+    return !!data && data.role === 'admin';
+}
+
+async function restoreAdminSession() {
+    if (!sb) return;
+    const { data } = await sb.auth.getSession();
+    const user = data && data.session ? data.session.user : null;
+
+    if (user && await checkAdminRole(user)) {
+        cloudUser = user;
+        isAdmin = true;
+    } else {
+        cloudUser = null;
+        isAdmin = false;
+    }
+    renderAll();
+    if (isAdmin) await migrateLegacyDataIfEmpty();
+}
+
+function startRealtime() {
+    if (!sb || realtimeChannel) return;
+
+    realtimeChannel = sb
+        .channel('yq-production-live')
+        .on(
+            'postgres_changes',
+            { event: '*', schema: 'public', table: 'production_records' },
+            async payload => {
+                const row = (payload.new && payload.new.work_date) ? payload.new : payload.old;
+                if (!row || row.work_date !== currentDate || isAdmin || realtimeBusy) return;
+                realtimeBusy = true;
+                await loadCloudDate(currentDate, true);
+                realtimeBusy = false;
+            }
+        )
+        .subscribe();
+}
+
 /* 7. PERHITUNGAN TARGET DAN LEMBUR */
 function autoOT(dateString) {
     const day = new Date(dateString + 'T00:00:00').getDay();
 
-    // Senin dan Selasa = 3 jam lembur.
-    // Rabu sampai Minggu = 2 jam lembur.
     return (day === 1 || day === 2) ? 3 : 2;
 }
 
 function hoursOf(line, dateString) {
-    const overtime = line.ot === null
+    const baseHours = line.workHours === undefined ? STD_HOURS : safeNumber(line.workHours);
+    const defaultOvertime = line.defaultOt === null || line.defaultOt === undefined
         ? autoOT(dateString)
-        : line.ot;
+        : safeNumber(line.defaultOt);
+    const overtime = line.ot === null ? defaultOvertime : line.ot;
 
-    return STD_HOURS + overtime;
+    return baseHours + overtime;
 }
 
 function targetOf(line, dateString) {
@@ -263,7 +479,6 @@ function pctOf(scan, target) {
 function clsOf(percent) {
     if (percent >= 100) return 'ok';
     if (percent >= 90) return 'warn';
-
     return 'bad';
 }
 
@@ -287,6 +502,7 @@ function sums(dept) {
 
     const total = {
         t: 0,
+        i: 0,
         o: 0,
         s: 0,
         r: 0,
@@ -295,10 +511,14 @@ function sums(dept) {
 
     day[dept].forEach(line => {
         total.t += targetOf(line, currentDate);
+
+        if (dept === 'assembly') {
+            total.i += line.input;
+        }
+
         total.o += line.out;
         total.s += line.scan;
 
-        // Repro dan WIP hanya dihitung untuk Stitching.
         if (dept === 'stitching') {
             total.r += line.repro;
             total.w += line.wip;
@@ -313,13 +533,8 @@ function rowHTML(dept, index, line) {
     const disabled = isAdmin && !shared ? '' : 'disabled';
 
     const target = targetOf(line, currentDate);
-
-    // Persentase menggunakan Scan PPC, bukan Output.
     const percent = pctOf(line.scan, target);
-
-    // Kekurangan target dihitung dari Scan PPC.
     const gap = Math.max(0, target - line.scan);
-
     const hours = hoursOf(line, currentDate);
 
     const missingPercent = target > 0
@@ -340,7 +555,7 @@ function rowHTML(dept, index, line) {
 
             <td>
                 <input type="number" min="0" step="0.5"
-                    placeholder="${autoOT(currentDate)} (auto)" ${disabled}
+                    placeholder="${line.defaultOt === null || line.defaultOt === undefined ? autoOT(currentDate) : line.defaultOt} (auto)" ${disabled}
                     data-dept="${dept}" data-idx="${index}"
                     data-f="ot" value="${line.ot === null ? '' : line.ot}">
             </td>
@@ -350,6 +565,14 @@ function rowHTML(dept, index, line) {
             <td class="target-td" id="c-${dept}-${index}-target">
                 ${fmt(target)}
             </td>
+
+            ${!isStitching ? `
+                <td>
+                    <input type="number" min="0" ${disabled}
+                        data-dept="${dept}" data-idx="${index}"
+                        data-f="input" value="${line.input}">
+                </td>
+            ` : ''}
 
             <td>
                 <input type="number" min="0" ${disabled}
@@ -379,27 +602,20 @@ function rowHTML(dept, index, line) {
 
             <td class="pct ${clsOf(percent)}"
                 id="c-${dept}-${index}-pct">
-
                 ${target > 0 ? f1(percent) + '%' : '—'}
-
             </td>
 
             <td class="gap ${gap > 0 ? 'bad' : 'ok'}"
                 id="c-${dept}-${index}-gap">
-
                 ${gap > 0 ? '-' + fmt(gap) : '0'}
-
             </td>
 
             <td class="status-td"
                 id="c-${dept}-${index}-status">
-
                 ${badgeHTML(percent)}
-
                 ${gap > 0
                     ? `<div class="hint">Kurang ${f1(missingPercent)}% (${fmt(gap)} pcs)</div>`
                     : `<div class="hint ok-hint">Sesuai target</div>`}
-
             </td>
 
             <td>
@@ -429,13 +645,8 @@ function updateRow(dept, index) {
     const line = getDay(currentDate)[dept][index];
 
     const target = targetOf(line, currentDate);
-
-    // Persentase menggunakan Scan PPC.
     const percent = pctOf(line.scan, target);
-
-    // Kekurangan target menggunakan Scan PPC.
     const gap = Math.max(0, target - line.scan);
-
     const hours = hoursOf(line, currentDate);
 
     $('#c-' + dept + '-' + index + '-target').textContent =
@@ -474,15 +685,17 @@ function updateRow(dept, index) {
 /* 12. HITUNG TOTAL TABEL */
 function recalcTotals(dept) {
     const total = sums(dept);
-
-    // Total persentase menggunakan total Scan PPC / total Target.
     const percent = pctOf(total.s, total.t);
 
     $('#tot-' + dept + '-target').textContent = fmt(total.t);
+
+    if (dept === 'assembly') {
+        $('#tot-assembly-input').textContent = fmt(total.i);
+    }
+
     $('#tot-' + dept + '-out').textContent = fmt(total.o);
     $('#tot-' + dept + '-scan').textContent = fmt(total.s);
 
-    // Elemen Repro dan WIP hanya tersedia di Stitching.
     if (dept === 'stitching') {
         $('#tot-stitching-repro').textContent = fmt(total.r);
         $('#tot-stitching-wip').textContent = fmt(total.w);
@@ -493,7 +706,6 @@ function recalcTotals(dept) {
     percentCell.textContent = f1(percent) + '%';
     percentCell.className = 'pct ' + clsOf(percent);
 
-    // Kekurangan total dihitung dari Scan PPC.
     const gap = Math.max(0, total.t - total.s);
 
     $('#tot-' + dept + '-gap').textContent =
@@ -512,7 +724,7 @@ function onDeptInput(event) {
 
     const allowedFields = dept === 'stitching'
         ? ['tph', 'ot', 'out', 'scan', 'repro', 'wip', 'remark']
-        : ['tph', 'ot', 'out', 'scan', 'remark'];
+        : ['tph', 'ot', 'input', 'out', 'scan', 'remark'];
 
     if (
         !DEPTS.some(item => item.key === dept) ||
@@ -547,11 +759,40 @@ function onDeptInput(event) {
     }
 
     saveState();
-
+    scheduleCloudSave();
     updateRow(dept, index);
 
     if (currentTab === 'home') renderHome();
     if (currentTab === 'report') renderReport();
+}
+
+/* PENGATURAN JAM KERJA HARIAN */
+async function saveDailySchedule() {
+    if (!isAdmin || shared) return;
+
+    const workHours = Number($('#scheduleWorkHours').value);
+    const overtime = Number($('#scheduleOvertime').value);
+
+    if (!Number.isFinite(workHours) || workHours < 1 || workHours > 24 ||
+        !Number.isFinite(overtime) || overtime < 0 || overtime > 16) {
+        alert('Jam kerja harus 1–24 jam dan lembur harus 0–16 jam.');
+        renderHome();
+        return;
+    }
+
+    const day = getDay(currentDate);
+    DEPTS.forEach(dept => {
+        day[dept.key].forEach(line => {
+            line.workHours = workHours;
+            line.defaultOt = overtime;
+        });
+    });
+
+    saveState();
+    const saved = await saveCloudDate(currentDate);
+    if (!saved) return;
+    renderAll();
+    alert('Jadwal jam kerja tanggal ' + longDate(currentDate) + ' berhasil diperbarui dan tersimpan online.');
 }
 
 /* 14. DASHBOARD HOME */
@@ -559,7 +800,6 @@ function renderHome() {
     const stitching = sums('stitching');
     const assembly = sums('assembly');
 
-    // Dashboard menggunakan Scan PPC / Target.
     const stitchingPercent = pctOf(stitching.s, stitching.t);
     const assemblyPercent = pctOf(assembly.s, assembly.t);
 
@@ -579,10 +819,20 @@ function renderHome() {
     asPercent.textContent = f1(assemblyPercent) + '%';
     asPercent.className = 'big ' + clsOf(assemblyPercent);
 
-    const overtime = autoOT(currentDate);
+    const scheduleLine = getDay(currentDate).stitching[0];
+    const workHours = scheduleLine.workHours === undefined ? STD_HOURS : scheduleLine.workHours;
+    const overtime = scheduleLine.defaultOt === null || scheduleLine.defaultOt === undefined
+        ? autoOT(currentDate)
+        : scheduleLine.defaultOt;
 
     $('#h-sched').textContent =
-        `${STD_HOURS} jam kerja + lembur ${overtime} jam (total ${STD_HOURS + overtime} jam)`;
+        `${workHours} jam kerja + lembur ${overtime} jam (total ${workHours + overtime} jam)`;
+    $('#scheduleWorkHours').value = workHours;
+    $('#scheduleOvertime').value = overtime;
+    const scheduleEditable = isAdmin && !shared;
+    $('#scheduleWorkHours').disabled = !scheduleEditable;
+    $('#scheduleOvertime').disabled = !scheduleEditable;
+    $('#btnSaveSchedule').style.display = scheduleEditable ? '' : 'none';
 
     $('#h-date2').textContent = longDate(currentDate);
 }
@@ -591,8 +841,6 @@ function renderHome() {
 function renderStitchingReport() {
     const day = getDay(currentDate);
     const total = sums('stitching');
-
-    // Persentase laporan menggunakan Scan PPC.
     const totalPercent = pctOf(total.s, total.t);
 
     let html = '';
@@ -609,13 +857,10 @@ function renderStitchingReport() {
                 <td>${fmt(line.scan)}</td>
                 <td>${fmt(line.repro)}</td>
                 <td>${fmt(line.wip)}</td>
-
                 <td class="pct ${clsOf(linePercent)}">
                     ${target > 0 ? f1(linePercent) + '%' : '—'}
                 </td>
-
                 <td>${badgeHTML(linePercent)}</td>
-
                 <td>${esc(line.remark) || '-'}</td>
             </tr>
         `;
@@ -629,11 +874,9 @@ function renderStitchingReport() {
             <td>${fmt(total.s)}</td>
             <td>${fmt(total.r)}</td>
             <td>${fmt(total.w)}</td>
-
             <td class="pct ${clsOf(totalPercent)}">
                 ${f1(totalPercent)}%
             </td>
-
             <td>${badgeHTML(totalPercent)}</td>
             <td>-</td>
         </tr>
@@ -646,8 +889,6 @@ function renderStitchingReport() {
 function renderAssemblyReport() {
     const day = getDay(currentDate);
     const total = sums('assembly');
-
-    // Persentase laporan menggunakan Scan PPC.
     const totalPercent = pctOf(total.s, total.t);
 
     let html = '';
@@ -660,15 +901,13 @@ function renderAssemblyReport() {
             <tr>
                 <td class="line-td">LINE ${index + 1}</td>
                 <td>${fmt(target)}</td>
+                <td>${fmt(line.input)}</td>
                 <td>${fmt(line.out)}</td>
                 <td>${fmt(line.scan)}</td>
-
                 <td class="pct ${clsOf(linePercent)}">
                     ${target > 0 ? f1(linePercent) + '%' : '—'}
                 </td>
-
                 <td>${badgeHTML(linePercent)}</td>
-
                 <td>${esc(line.remark) || '-'}</td>
             </tr>
         `;
@@ -678,13 +917,12 @@ function renderAssemblyReport() {
         <tr class="totrow">
             <td>TOTAL</td>
             <td>${fmt(total.t)}</td>
+            <td>${fmt(total.i)}</td>
             <td>${fmt(total.o)}</td>
             <td>${fmt(total.s)}</td>
-
             <td class="pct ${clsOf(totalPercent)}">
                 ${f1(totalPercent)}%
             </td>
-
             <td>${badgeHTML(totalPercent)}</td>
             <td>-</td>
         </tr>
@@ -702,7 +940,6 @@ function renderReport() {
     const grandOutput = stitching.o + assembly.o;
     const grandScan = stitching.s + assembly.s;
 
-    // Persentase gabungan menggunakan total Scan PPC / total Target.
     const grandPercent = pctOf(grandScan, grandTarget);
 
     $('#r-t').textContent = fmt(grandTarget);
@@ -713,10 +950,7 @@ function renderReport() {
     reportPercent.textContent = f1(grandPercent) + '%';
     reportPercent.className = 'big ' + clsOf(grandPercent);
 
-    // Total Scan PPC dari kedua departemen.
     $('#r-s').textContent = fmt(grandScan);
-
-    // Repro dan WIP hanya dari Stitching.
     $('#r-r').textContent = fmt(stitching.r);
     $('#r-w').textContent = fmt(stitching.w);
 
@@ -764,17 +998,19 @@ function applyModeUI() {
 
     $('#toolbar').classList.toggle('show', adminMode);
 
-    $('#btnLogin').style.display =
-        adminMode || shared ? 'none' : '';
+    $('#btnLogin').style.display = adminMode || shared ? 'none' : '';
 
     const banner = $('#viewerBanner');
-
-    banner.classList.toggle('show', !!shared);
+    const viewerMode = !adminMode && !shared;
+    banner.classList.toggle('show', !!shared || viewerMode);
 
     if (shared) {
         banner.innerHTML =
-            'Mode Karyawan (hanya lihat) — Anda melihat snapshot rekap dari Admin untuk tanggal <b>' +
+            'Mode Karyawan (hanya lihat) — snapshot lama untuk tanggal <b>' +
             longDate(shared.date) + '</b>.';
+    } else if (viewerMode) {
+        banner.textContent =
+            'Mode Karyawan (hanya lihat) — data tersinkron otomatis dari database online.';
     } else {
         banner.innerHTML = '';
     }
@@ -793,10 +1029,8 @@ function renderAll() {
     $('#as-date').textContent = longDate(currentDate);
 
     renderHome();
-
     renderDept('stitching');
     renderDept('assembly');
-
     renderReport();
 }
 
@@ -821,122 +1055,120 @@ function tick() {
     }
 }
 
-/* 22. LOGIN DAN PASSWORD */
-function getPass() {
-    return localStorage.getItem('yqPass') || APP_PASS_DEFAULT;
-}
-
-function loginAdmin(event) {
+/* 22. LOGIN DAN PASSWORD SUPABASE */
+async function loginAdmin(event) {
     event.preventDefault();
 
     if (shared) {
         alert('Link karyawan hanya dapat digunakan untuk melihat data.');
         return;
     }
-
-    if ($('#passInput').value === getPass()) {
-        isAdmin = true;
-
-        sessionStorage.setItem('yqAdmin', '1');
-
-        $('#loginOverlay').classList.remove('show');
-
-        renderAll();
-
-        alert('Login berhasil. Mode Admin aktif.');
-
-    } else {
-        alert('Password salah!');
-        $('#passInput').select();
+    if (!sb) {
+        alert('Supabase belum dikonfigurasi. Periksa supabase-config.js.');
+        return;
     }
+
+    const email = $('#emailInput').value.trim();
+    const password = $('#passInput').value;
+
+    const { data, error } = await sb.auth.signInWithPassword({
+        email,
+        password
+    });
+
+    if (error || !data.user) {
+        alert('Login gagal. Periksa email dan password Supabase kamu.');
+        $('#passInput').select();
+        return;
+    }
+
+    const allowed = await checkAdminRole(data.user);
+    if (!allowed) {
+        await sb.auth.signOut();
+        alert('Akun ini belum memiliki hak akses admin.');
+        return;
+    }
+
+    cloudUser = data.user;
+    isAdmin = true;
+    $('#loginOverlay').classList.remove('show');
+    renderAll();
+    await migrateLegacyDataIfEmpty();
+    alert('Login berhasil. Mode Admin aktif.');
 }
 
-function logoutAdmin() {
+async function logoutAdmin() {
+    if (sb) await sb.auth.signOut();
     isAdmin = false;
-
-    sessionStorage.removeItem('yqAdmin');
-
+    cloudUser = null;
     renderAll();
-
     alert('Anda sudah logout dari mode admin.');
 }
 
-function changePassword() {
-    const oldPassword = prompt('Masukkan password lama:');
+async function changePassword() {
+    if (!isAdmin || !sb) return;
 
-    if (oldPassword === null) return;
-
-    if (oldPassword !== getPass()) {
-        alert('Password lama salah!');
-        return;
-    }
-
-    const newPassword = prompt('Password baru (minimal 4 karakter):');
-
+    const newPassword = prompt('Masukkan password admin baru (minimal 8 karakter):');
     if (newPassword === null) return;
 
-    if (newPassword.length < 4) {
-        alert('Password terlalu pendek.');
+    if (newPassword.length < 8) {
+        alert('Password minimal 8 karakter.');
         return;
     }
 
-    localStorage.setItem('yqPass', newPassword);
-
-    alert('Password berhasil diganti.');
+    const { error } = await sb.auth.updateUser({ password: newPassword });
+    if (error) {
+        alert('Password gagal diganti: ' + error.message);
+        return;
+    }
+    alert('Password akun admin berhasil diganti.');
 }
 
 /* 23. LINK KARYAWAN */
 async function createShareLink() {
     if (!isAdmin || shared) return;
 
-    const day = getDay(currentDate);
-
-    const snapshot = {
-        d: currentDate,
-        s: day.stitching,
-        a: day.assembly
-    };
-
-    const url =
-        location.href.split('#')[0] + '#v=' + enc(snapshot);
+    const url = location.href.split('#')[0];
 
     try {
-        if (!navigator.clipboard) {
-            throw new Error('Clipboard tidak tersedia');
-        }
-
         await navigator.clipboard.writeText(url);
-
-        alert(
-            'Link karyawan berhasil disalin. Silakan kirim ke grup karyawan.'
-        );
-
+        alert('Link website berhasil disalin. Karyawan akan melihat data online terbaru.');
     } catch (error) {
-        prompt('Salin link berikut untuk karyawan:', url);
+        prompt('Salin link website berikut untuk karyawan:', url);
     }
 }
 
 /* 24. EXPORT DATA */
-function exportData() {
-    if (!isAdmin || shared) return;
+async function exportData() {
+    if (!isAdmin || shared || !sb) return;
+
+    const { data, error } = await sb
+        .from('production_records')
+        .select('work_date,department,line_number,data')
+        .order('work_date', { ascending: true });
+
+    if (error) {
+        alert('Export gagal: ' + error.message);
+        return;
+    }
+
+    const exportState = {};
+    (data || []).forEach(row => {
+        if (!exportState[row.work_date]) exportState[row.work_date] = blankDay();
+        exportState[row.work_date][row.department][Number(row.line_number) - 1] = norm(row.data);
+    });
 
     const blob = new Blob(
-        [JSON.stringify(state, null, 2)],
+        [JSON.stringify(exportState, null, 2)],
         { type: 'application/json' }
     );
-
     const url = URL.createObjectURL(blob);
-
     const link = document.createElement('a');
-
     link.href = url;
     link.download = 'rekap-yihquan-' + currentDate + '.json';
-
     document.body.appendChild(link);
-
     link.click();
     link.remove();
-
     URL.revokeObjectURL(url);
 }
 
@@ -997,34 +1229,35 @@ function importData(event) {
     if (!isAdmin || shared) return;
 
     const file = event.target.files[0];
-
     if (!file) return;
 
     const reader = new FileReader();
-
-    reader.onload = () => {
+    reader.onload = async () => {
         try {
             const imported = JSON.parse(reader.result);
             const validated = validateImportData(imported);
 
-            if (
-                !confirm(
-                    'Import akan mengganti seluruh data yang tersimpan. Lanjutkan?'
-                )
-            ) {
+            if (!confirm('Import akan mengirim dan mengganti data pada tanggal yang ada di file ke database online. Lanjutkan?')) {
                 return;
             }
 
-            state = validated;
+            const rows = [];
+            Object.keys(validated).forEach(dateString => {
+                rows.push(...rowsForDate(dateString, validated[dateString]));
+            });
 
+            const { error } = await sb
+                .from('production_records')
+                .upsert(rows, { onConflict: 'work_date,department,line_number' });
+
+            if (error) throw error;
+
+            state = { ...state, ...validated };
             saveState();
-            renderAll();
-
-            alert('Data berhasil di-import.');
-
+            await loadCloudDate(currentDate, true);
+            alert('Data berhasil di-import ke database online.');
         } catch (error) {
             alert('Import gagal!\n\n' + error.message);
-
         } finally {
             $('#fileImport').value = '';
         }
@@ -1034,26 +1267,32 @@ function importData(event) {
         alert('File tidak dapat dibaca.');
         $('#fileImport').value = '';
     };
-
     reader.readAsText(file);
 }
 
 /* 27. RESET DATA HARIAN */
-function resetDay() {
-    if (!isAdmin || shared) return;
+async function resetDay() {
+    if (!isAdmin || shared || !sb) return;
 
     const confirmation = confirm(
         'Reset semua data tanggal ' + currentDate +
-        '?\n\nData tanggal ini akan dihapus.'
+        '?\\n\\nData tanggal ini akan dihapus dari database online.'
     );
-
     if (!confirmation) return;
 
+    const { error } = await sb
+        .from('production_records')
+        .delete()
+        .eq('work_date', currentDate);
+
+    if (error) {
+        alert('Data gagal di-reset: ' + error.message);
+        return;
+    }
+
     delete state[currentDate];
-
     saveState();
-    renderAll();
-
+    await loadCloudDate(currentDate, true);
     alert('Data tanggal berhasil di-reset.');
 }
 
@@ -1081,14 +1320,16 @@ function bindEvents() {
         );
     });
 
-    $('#datePick').addEventListener('change', event => {
+    $('#btnSaveSchedule').addEventListener('click', saveDailySchedule);
+
+    $('#datePick').addEventListener('change', async event => {
         if (shared) return;
 
         currentDate = validDateString(event.target.value)
             ? event.target.value
             : todayStr();
 
-        renderAll();
+        await loadCloudDate(currentDate, true);
     });
 
     $('#btnLogin').addEventListener('click', () => {
@@ -1096,8 +1337,9 @@ function bindEvents() {
 
         $('#loginOverlay').classList.add('show');
 
+        $('#emailInput').value = '';
         $('#passInput').value = '';
-        $('#passInput').focus();
+        $('#emailInput').focus();
     });
 
     $('#btnCancel').addEventListener('click', () => {
@@ -1158,23 +1400,26 @@ function bindEvents() {
 }
 
 /* 30. INISIALISASI */
-function initApp() {
-    const hasShared = checkHash();
+async function initApp() {
+    if (!SUPABASE_READY) {
+        alert('Website belum terhubung ke Supabase. Isi URL dan Publishable Key di supabase-config.js.');
+    }
 
-    currentDate = hasShared
-        ? shared.date
-        : todayStr();
+    const hasShared = checkHash();
+    currentDate = hasShared ? shared.date : todayStr();
 
     bindEvents();
-
     $('#datePick').value = currentDate;
-
     tick();
 
+    if (!hasShared) {
+        await loadCloudDate(currentDate, false);
+        await restoreAdminSession();
+        startRealtime();
+    }
+
     renderAll();
-
     setTab('home');
-
     window.setInterval(tick, 1000);
 }
 
